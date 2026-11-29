@@ -201,7 +201,9 @@ function WhatsappContent() {
         </div>
         <p className="text-xs text-slate-400 mt-3">
           Los gastos que llegan por WhatsApp aparecen en Gastos con la etiqueta &quot;💬 whatsapp&quot; y a nombre de quien
-          los mandó. Fotos de recibos todavía no — viene en una próxima versión.
+          los mandó. 📸 También pueden mandar una foto del recibo o el PDF de la factura: la app lo lee, les muestra
+          monto, local, fecha y categoría, y lo registra cuando respondan <strong>sí</strong> (o lo descarta con <strong>no</strong>). Las fotos no
+          se guardan.
         </p>
       </div>
       </Section>

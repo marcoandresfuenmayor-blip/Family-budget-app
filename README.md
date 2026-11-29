@@ -192,11 +192,27 @@ Archivo: `supabase/migration_v9_perfil_feedback_admin.sql`.
 - **Revisión semanal**: aviso de días sin gastos y gastos habituales que faltan.
 - La marca "extra" pasa a ser **"⚡ Imprevisto"**. Las marcas antiguas se reiniciaron; el respaldo está en la tabla `backup_expenses_is_extra_20261124`.
 
+## 3.6.3 Compras y despensa (v11, ya aplicada)
+
+Archivo: `supabase/migration_v11_compras_despensa.sql`. Nueva pestaña **Compras y despensa**:
+despensa con marca y presentación, lista automática (quincenal y perecibles semanales), total en vivo
+contra el presupuesto de cada compra, "Terminar compra" (guarda precios y, si quieren, el gasto),
+historial y cambios de precio.
+
 ## 3.7 Conectar WhatsApp (una sola vez, ~20 minutos)
 
 La app ya tiene todo listo para recibir mensajes; falta crear la conexión con WhatsApp en Meta
 (gratis para uso personal). Estos pasos los tienes que hacer tú porque implican crear una cuenta y
 manejar claves.
+
+**A0. Si no te llega el código de verificación de Meta**
+
+Meta exige verificar tu cuenta de desarrollador con un código por SMS. Si no llega:
+- Revisa en **Centro de cuentas → Información personal** que tu número esté guardado con `+593` y sin el 0 inicial.
+- Quita y vuelve a agregar el número; si aparece la opción, pide el código por **WhatsApp** en vez de SMS.
+- Si tienes autenticación en dos pasos por SMS en Facebook, cámbiala temporalmente a app de autenticación.
+- Prueba desde otra red (datos móviles en vez de wifi) y espera 24 horas entre intentos: Meta bloquea temporalmente tras varios intentos.
+- Si sigue fallando, prueba con el número de tu pareja (la cuenta de desarrollador puede ser de cualquiera de los dos).
 
 **A. Crear la app en Meta**
 
@@ -227,6 +243,8 @@ Vercel → tu proyecto → **Settings → Environment Variables**, agrega (entor
 | `WHATSAPP_ACCESS_TOKEN` | El token permanente del paso A4 |
 | `WHATSAPP_PHONE_NUMBER_ID` | El Phone number ID del paso A2 |
 | `NEXT_PUBLIC_WHATSAPP_NUMBER` | El número de prueba, solo dígitos con código de país (ej. `15551234567`) |
+| `ANTHROPIC_API_KEY` | Para leer fotos y PDF de recibos. Créala en [console.anthropic.com](https://console.anthropic.com) → **API Keys** (necesita saldo; cada recibo cuesta menos de un centavo). ⚠️ Secreta, sin `NEXT_PUBLIC_`. |
+| `ANTHROPIC_MODEL` | Opcional. Por defecto `claude-haiku-5-5` (rápido y económico). |
 
 Luego **Deployments → los tres puntos del último → Redeploy** para que tome las claves.
 

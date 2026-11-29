@@ -1,17 +1,20 @@
 // Webhook de WhatsApp (Meta Cloud API). Recibe los mensajes que la
 // pareja manda al número de la app y los convierte en gastos.
 //
-// Variables de entorno necesarias en Vercel (ver README, sección 3.6):
+// Variables de entorno necesarias en Vercel (ver README, sección 3.7):
 //   WHATSAPP_VERIFY_TOKEN, WHATSAPP_APP_SECRET, WHATSAPP_ACCESS_TOKEN,
 //   WHATSAPP_PHONE_NUMBER_ID, SUPABASE_SERVICE_ROLE_KEY
+//   ANTHROPIC_API_KEY (para leer fotos y PDF de recibos)
 import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
-import { descriptionKey, monthEndKey, normalizeText } from "@/lib/insights";
-import { detectCommand, HELP_TEXT, parseExpenseMessage } from "@/lib/whatsappParser";
+import { descriptionKey, monthEndKey, normalizeText, stripAutoSuffix } from "@/lib/insights";
+import { detectCommand, HELP_TEXT, parseAmount, parseExpenseMessage } from "@/lib/whatsappParser";
+import { readReceipt } from "@/lib/receiptReader";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
+export const maxDuration = 60; // leer un recibo con IA puede tardar unos segundos
 
 type Link = { phone: string; user_id: string; household_id: string };
 
@@ -105,21 +108,23 @@ async function handleMessage(db: SupabaseClient, msg: any) {
   if (!from || !waId) return;
   const text: string = msg.type === "text" ? String(msg.text?.body ?? "").trim() : "";
 
+  const isMedia = msg.type === "image" || msg.type === "document";
+  const caption: string = String(msg.image?.caption ?? msg.document?.caption ?? "").trim();
+
   // Evita procesar dos veces el mismo mensaje si WhatsApp lo reenvía.
-  const { error: dupError } = await db.from("whatsapp_messages").insert({ wa_message_id: waId, phone: from, body: text });
+  const { error: dupError } = await db
+    .from("whatsapp_messages")
+    .insert({ wa_message_id: waId, phone: from, body: isMedia ? `[${msg.type}] ${caption}`.trim() : text });
   if (dupError) return;
 
-  if (msg.type !== "text") {
-    await sendText(
-      from,
-      "📷 Por ahora solo entiendo mensajes de texto, por ejemplo: *gasolina 20*. Leer fotos de recibos viene en una próxima versión."
-    );
+  if (msg.type !== "text" && !isMedia) {
+    await sendText(from, "Puedo leer texto (ej. *gasolina 20*), fotos de recibos y facturas en PDF. Ese tipo de mensaje todavía no lo entiendo.");
     return;
   }
 
-  const command = detectCommand(text);
+  const command = isMedia ? null : detectCommand(text);
 
-  if (command.type === "link") {
+  if (command?.type === "link") {
     await linkNumber(db, from, command.code);
     return;
   }
@@ -133,6 +138,9 @@ async function handleMessage(db: SupabaseClient, msg: any) {
     return;
   }
 
+  if (isMedia || !command) return handleReceipt(db, link as Link, msg, caption);
+  if (command.type === "confirm") return confirmReceipt(db, link as Link, command.rest, waId);
+  if (command.type === "reject") return rejectReceipt(db, link as Link);
   if (command.type === "help") return sendText(from, HELP_TEXT);
   if (command.type === "undo") return undoLast(db, link as Link);
   if (command.type === "summary") return sendSummary(db, link as Link);
@@ -205,19 +213,45 @@ async function registerExpense(db: SupabaseClient, link: Link, text: string, waI
     return;
   }
 
-  const date = todayEcuador();
+  await saveAndReply(db, link, ctx, {
+    categoryId: parsed.categoryId,
+    cardId: parsed.cardId,
+    description: parsed.description,
+    amount: parsed.amount,
+    date: todayEcuador(),
+    isExtra: parsed.isExtra,
+    isFreeMoney: parsed.isFreeMoney,
+    unknownCategory: parsed.categoryReason === "otros",
+    waId,
+  });
+}
+
+type Ctx = Awaited<ReturnType<typeof loadContext>>;
+type NewExpense = {
+  categoryId: string;
+  cardId: string | null;
+  description: string;
+  amount: number;
+  date: string;
+  isExtra: boolean;
+  isFreeMoney: boolean;
+  unknownCategory: boolean;
+  waId: string;
+};
+
+async function saveAndReply(db: SupabaseClient, link: Link, ctx: Ctx, x: NewExpense) {
   const { data: inserted, error } = await db
     .from("expenses")
     .insert({
       household_id: link.household_id,
-      category_id: parsed.categoryId,
-      card_id: parsed.cardId,
-      description: parsed.description,
-      amount: parsed.amount,
-      expense_date: date,
+      category_id: x.categoryId,
+      card_id: x.cardId,
+      description: x.description,
+      amount: x.amount,
+      expense_date: x.date,
       is_recurring: false,
-      is_extra: parsed.isExtra,
-      is_free_money: parsed.isFreeMoney,
+      is_extra: x.isExtra,
+      is_free_money: x.isFreeMoney,
       created_by: link.user_id,
       source: "whatsapp",
     })
@@ -229,29 +263,29 @@ async function registerExpense(db: SupabaseClient, link: Link, text: string, waI
     await sendText(link.phone, "⚠️ No pude guardar el gasto por un error. Intenta de nuevo en un momento o regístralo en la app.");
     return;
   }
-  await db.from("whatsapp_messages").update({ expense_id: inserted.id }).eq("wa_message_id", waId);
+  await db.from("whatsapp_messages").update({ expense_id: inserted.id }).eq("wa_message_id", x.waId);
 
-  // ¿Ya había uno igual hoy?
+  // ¿Ya había uno igual ese día?
   const { data: sameDay } = await db
     .from("expenses")
     .select("id, description")
     .eq("household_id", link.household_id)
-    .eq("expense_date", date)
-    .eq("amount", parsed.amount)
+    .eq("expense_date", x.date)
+    .eq("amount", x.amount)
     .neq("id", inserted.id);
-  const duplicate = (sameDay ?? []).some((e: any) => descriptionKey(e.description) === descriptionKey(parsed.description));
+  const duplicate = (sameDay ?? []).some((e: any) => descriptionKey(e.description) === descriptionKey(x.description));
 
-  const cat = ctx.categories.find((c) => c.id === parsed.categoryId);
-  const card = ctx.cards.find((c) => c.id === parsed.cardId);
-  const month = date.slice(0, 7);
-  const spent = await monthSpentInCategory(db, link.household_id, parsed.categoryId, month);
-  const limit = Number(ctx.budgets.find((b) => b.category_id === parsed.categoryId)?.monthly_limit ?? 0);
+  const cat = ctx.categories.find((c) => c.id === x.categoryId);
+  const card = ctx.cards.find((c) => c.id === x.cardId);
+  const month = x.date.slice(0, 7);
+  const spent = await monthSpentInCategory(db, link.household_id, x.categoryId, month);
+  const limit = Number(ctx.budgets.find((b) => b.category_id === x.categoryId)?.monthly_limit ?? 0);
 
   const lines = [
-    `✅ Registrado: *${money(parsed.amount)}* · ${parsed.description}`,
+    `✅ Registrado: *${money(x.amount)}* · ${x.description}${x.date !== todayEcuador() ? ` (${x.date.slice(8, 10)}/${x.date.slice(5, 7)})` : ""}`,
     `${cat ? `${cat.icon} ${cat.name}` : ""}${card ? ` · 💳 ${card.name}` : " · efectivo / sin tarjeta"}`,
   ];
-  const tags = [parsed.isFreeMoney ? "🎈 plata libre" : "", parsed.isExtra ? "⚡ imprevisto" : ""].filter(Boolean);
+  const tags = [x.isFreeMoney ? "🎈 plata libre" : "", x.isExtra ? "⚡ imprevisto" : ""].filter(Boolean);
   if (tags.length) lines.push(tags.join(" · "));
   if (limit > 0) {
     const pct = (spent / limit) * 100;
@@ -260,11 +294,218 @@ async function registerExpense(db: SupabaseClient, link: Link, text: string, waI
   } else {
     lines.push(`Llevan ${money(spent)} en ${cat?.name ?? "esta categoría"} este mes.`);
   }
-  if (parsed.categoryReason === "otros") lines.push("📦 No supe la categoría, lo dejé en Otros — puedes cambiarla en la app.");
-  if (duplicate) lines.push("👀 Ojo: ya había un gasto igual hoy. Si fue por error, responde *deshacer*.");
+  if (x.unknownCategory) lines.push("📦 No supe la categoría, lo dejé en Otros — puedes cambiarla en la app.");
+  if (duplicate) lines.push("👀 Ojo: ya había un gasto igual ese día. Si fue por error, responde *deshacer*.");
   else lines.push("Si algo está mal, responde *deshacer*.");
 
   await sendText(link.phone, lines.join("\n"));
+}
+
+// ---------------------------------------------------------------
+// RECIBOS: foto o PDF -> la IA lo lee -> se pide confirmar con "sí"
+// ---------------------------------------------------------------
+const IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp", "image/gif"];
+const MAX_BYTES = 5 * 1024 * 1024;
+
+type PendingPayload = {
+  amount: number;
+  description: string;
+  date: string;
+  categoryId: string;
+  cardId: string | null;
+  isExtra: boolean;
+  isFreeMoney: boolean;
+  unknownCategory: boolean;
+};
+
+async function downloadMedia(mediaId: string) {
+  const version = process.env.WHATSAPP_GRAPH_VERSION || "v21.0";
+  const token = process.env.WHATSAPP_ACCESS_TOKEN;
+  const meta = await fetch(`https://graph.facebook.com/${version}/${mediaId}`, { headers: { Authorization: `Bearer ${token}` } });
+  if (!meta.ok) return null;
+  const info = await meta.json();
+  if (!info.url) return null;
+  if (info.file_size && Number(info.file_size) > MAX_BYTES) return { tooBig: true as const };
+  const file = await fetch(info.url, { headers: { Authorization: `Bearer ${token}` } });
+  if (!file.ok) return null;
+  const buf = Buffer.from(await file.arrayBuffer());
+  if (buf.length > MAX_BYTES) return { tooBig: true as const };
+  return { base64: buf.toString("base64"), mimeType: String(info.mime_type ?? "").split(";")[0] };
+}
+
+function titleCase(s: string) {
+  return s
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim()
+    .split(" ")
+    .map((w) => (w ? w.charAt(0).toUpperCase() + w.slice(1) : w))
+    .join(" ");
+}
+
+async function handleReceipt(db: SupabaseClient, link: Link, msg: any, caption: string) {
+  const media = msg.image ?? msg.document;
+  if (msg.type === "document" && media?.mime_type !== "application/pdf") {
+    await sendText(link.phone, "📄 De documentos solo leo PDF (por ejemplo, la factura electrónica). También puedes mandar una foto del recibo.");
+    return;
+  }
+  if (!process.env.ANTHROPIC_API_KEY) {
+    await sendText(link.phone, "📸 La lectura de recibos todavía no está activada. Mientras tanto, escríbeme el gasto, por ejemplo: *supermaxi 34,50*.");
+    return;
+  }
+
+  await sendText(link.phone, "📸 Recibido, estoy leyendo el recibo…");
+
+  const file = media?.id ? await downloadMedia(media.id) : null;
+  if (!file) {
+    await sendText(link.phone, "⚠️ No pude descargar el archivo. Intenta enviarlo otra vez.");
+    return;
+  }
+  if ("tooBig" in file) {
+    await sendText(link.phone, "⚠️ El archivo pesa más de 5 MB. Prueba con una foto normal (no en calidad HD) o un PDF más liviano.");
+    return;
+  }
+  const mediaType = msg.type === "document" ? "application/pdf" : IMAGE_TYPES.includes(file.mimeType) ? file.mimeType : "image/jpeg";
+
+  const ctx = await loadContext(db, link.household_id);
+  const today = todayEcuador();
+  const receipt = await readReceipt({
+    base64: file.base64,
+    mediaType,
+    categories: ctx.categories.map((c) => c.name),
+    today,
+  });
+
+  if (!receipt || !receipt.isReceipt || !receipt.amount) {
+    await sendText(
+      link.phone,
+      "🤔 No logré leer el total de ese recibo. Prueba con una foto más cerca y con buena luz, o escríbeme el gasto: *supermaxi 34,50*."
+    );
+    return;
+  }
+
+  // Descripción: si ya registraron este local, usa el mismo nombre (así los promedios quedan juntos).
+  const { data: history } = await db
+    .from("expenses")
+    .select("description, category_id, card_id")
+    .eq("household_id", link.household_id)
+    .order("created_at", { ascending: false })
+    .limit(400);
+  const hist = (history ?? []) as { description: string; category_id: string; card_id: string | null }[];
+  const merchant = receipt.merchant ? titleCase(receipt.merchant) : receipt.summary ? titleCase(receipt.summary) : "Compra";
+  const mKey = descriptionKey(merchant);
+  const firstWord = mKey.split(" ")[0] ?? "";
+  const same =
+    hist.find((h) => descriptionKey(h.description) === mKey) ??
+    (firstWord.length >= 4 ? hist.find((h) => descriptionKey(h.description).startsWith(firstWord)) : undefined);
+  const description = same ? stripAutoSuffix(same.description) : merchant;
+
+  // Categoría: historial del local > lo que sugirió la IA > Otros.
+  let categoryId = same?.category_id ?? null;
+  let unknownCategory = false;
+  if (!categoryId && receipt.category) {
+    const k = normalizeText(receipt.category);
+    categoryId = ctx.categories.find((c) => normalizeText(c.name) === k)?.id ?? null;
+  }
+  if (!categoryId) {
+    const fallback = parseExpenseMessage(`${merchant} ${receipt.amount}`, [], ctx.categories, hist);
+    categoryId = fallback?.categoryId ?? ctx.categories[0]?.id ?? null;
+    unknownCategory = fallback?.categoryReason === "otros";
+  }
+  if (!categoryId) {
+    await sendText(link.phone, "⚠️ No encontré categorías en tu hogar. Revisa la app.");
+    return;
+  }
+
+  // Tarjeta y marcas: del texto que acompaña la foto (ej. "daya libre").
+  const fromCaption = caption ? parseExpenseMessage(`${caption} ${receipt.amount}`, ctx.cards, ctx.categories, hist) : null;
+  const cardId = fromCaption?.cardId ?? null;
+
+  // Fecha: la del recibo si es de los últimos 60 días; si no, hoy.
+  const minDate = new Date(Date.now() - 60 * 86400000).toISOString().slice(0, 10);
+  const date = receipt.date && receipt.date <= today && receipt.date >= minDate ? receipt.date : today;
+
+  const payload: PendingPayload = {
+    amount: receipt.amount,
+    description,
+    date,
+    categoryId,
+    cardId,
+    isExtra: fromCaption?.isExtra ?? false,
+    isFreeMoney: fromCaption?.isFreeMoney ?? false,
+    unknownCategory,
+  };
+  await db.from("whatsapp_pending_receipts").delete().eq("phone", link.phone);
+  await db.from("whatsapp_pending_receipts").insert({
+    phone: link.phone,
+    user_id: link.user_id,
+    household_id: link.household_id,
+    payload,
+  });
+
+  const cat = ctx.categories.find((c) => c.id === categoryId);
+  const card = ctx.cards.find((c) => c.id === cardId);
+  const cardLine = card
+    ? `💳 ${card.name}`
+    : receipt.paidWithCard
+    ? "💳 pagado con tarjeta, pero no sé cuál (dime *sí daya* o *sí marco*)"
+    : "💵 efectivo / sin tarjeta";
+  await sendText(
+    link.phone,
+    [
+      "📸 Leí este recibo:",
+      `*${money(receipt.amount)}* · ${description}${receipt.summary ? ` (${receipt.summary})` : ""}`,
+      `📅 ${date.slice(8, 10)}/${date.slice(5, 7)} · ${cat ? `${cat.icon} ${cat.name}` : ""}`,
+      cardLine,
+      "",
+      "Responde *sí* para registrarlo o *no* para descartarlo.",
+      "También puedes corregir: *sí 52,30* · *sí daya* · *sí libre*.",
+    ].join("\n")
+  );
+}
+
+async function latestPending(db: SupabaseClient, link: Link) {
+  const { data } = await db
+    .from("whatsapp_pending_receipts")
+    .select("id, payload, expires_at")
+    .eq("phone", link.phone)
+    .gt("expires_at", new Date().toISOString())
+    .order("created_at", { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  return data as { id: string; payload: PendingPayload } | null;
+}
+
+async function confirmReceipt(db: SupabaseClient, link: Link, rest: string, waId: string) {
+  const pending = await latestPending(db, link);
+  if (!pending) {
+    // Sin recibo pendiente: "ok 20" o "listo 15" se tratan como gasto normal.
+    if (rest && parseAmount(rest)) return registerExpense(db, link, rest, waId);
+    await sendText(link.phone, "No tengo ningún recibo esperando confirmación (duran 30 minutos). Mándame la foto otra vez o escribe el gasto.");
+    return;
+  }
+  const ctx = await loadContext(db, link.household_id);
+  const p = { ...pending.payload };
+
+  if (rest) {
+    // Correcciones: monto, tarjeta, "libre", "imprevisto", "efectivo".
+    const amt = parseAmount(rest);
+    if (amt) p.amount = amt.amount;
+    const hint = parseExpenseMessage(`${amt ? amt.rest : rest} ${p.amount}`, ctx.cards, ctx.categories, []);
+    if (hint?.cardId) p.cardId = hint.cardId;
+    if (/efectivo|sin tarjeta/i.test(rest)) p.cardId = null;
+    if (hint?.isFreeMoney) p.isFreeMoney = true;
+    if (hint?.isExtra) p.isExtra = true;
+  }
+
+  await db.from("whatsapp_pending_receipts").delete().eq("phone", link.phone);
+  await saveAndReply(db, link, ctx, { ...p, waId });
+}
+
+async function rejectReceipt(db: SupabaseClient, link: Link) {
+  const pending = await latestPending(db, link);
+  await db.from("whatsapp_pending_receipts").delete().eq("phone", link.phone);
+  await sendText(link.phone, pending ? "🗑️ Listo, descarté ese recibo. No se registró nada." : "No había ningún recibo pendiente.");
 }
 
 async function undoLast(db: SupabaseClient, link: Link) {

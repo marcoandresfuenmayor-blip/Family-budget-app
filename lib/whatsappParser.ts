@@ -188,10 +188,18 @@ export type Command =
   | { type: "undo" }
   | { type: "summary" }
   | { type: "query"; text: string }
+  | { type: "confirm"; rest: string }
+  | { type: "reject" }
   | { type: "expense" };
 
 export function detectCommand(text: string): Command {
   const norm = normalizeText(text);
+  // Respuestas a un recibo leído por foto: "sí", "sí 52,30", "sí tarjeta daya", "no".
+  const confirm = text
+    .trim()
+    .match(/^(s[ií]|ok|dale|listo|confirmo|confirmar|registrar|reg[ií]stralo)(?:[\s,.!]+(.*))?$/i);
+  if (confirm) return { type: "confirm", rest: (confirm[2] ?? "").trim() };
+  if (/^(no|cancelar|cancela|descartar|descarta)$/.test(norm)) return { type: "reject" };
   const link = norm.match(/^vincular\s+([a-z0-9]{6})$/);
   if (link) return { type: "link", code: link[1].toUpperCase() };
   if (!norm || ["ayuda", "help", "hola", "menu", "comandos", "buenas", "buenos dias", "buenas tardes", "buenas noches"].includes(norm))
@@ -208,6 +216,7 @@ export const HELP_TEXT = [
   "• *supermaxi 34,50 daya* → con la tarjeta Daya",
   "• *almuerzo 8 libre* → de tu plata libre",
   "• *mecánico 80 imprevisto* → marcado como imprevisto",
+  "• 📸 *una foto o PDF del recibo* → lo leo y te pido confirmar (puedes escribir *daya* o *libre* en el texto de la foto)",
   "• *cuánto llevo en alimentación* → cómo van en esa categoría",
   "• *resumen* → el mes en un mensaje",
   "• *deshacer* → borra lo último que registraste por aquí",

@@ -17,6 +17,7 @@ const groups: { label: string; links: { href: string; icon: IconName; label: str
       { href: "/gastos", icon: "receipt", label: "Gastos", help: "Registrar y revisar gastos, gastos fijos y compras a cuotas" },
       { href: "/ingresos", icon: "wallet", label: "Ingresos", help: "Sueldos, ingresos extra y lo que esperan recibir" },
       { href: "/tarjetas", icon: "card", label: "Tarjetas", help: "Cortes, pagos y consumos de cada tarjeta de crédito" },
+      { href: "/compras", icon: "list", label: "Compras y despensa", help: "Lista de compras, despensa con marcas y precios, y compras quincenales y semanales" },
     ],
   },
   {
